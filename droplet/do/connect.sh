@@ -9,6 +9,7 @@
 #
 #     ~/bridge/connect.sh insights-private            # interactive shell
 #     ~/bridge/connect.sh insights-private "uptime"   # run one command
+#     ~/bridge/connect.sh --dry-run insights-private  # resolve + print, no SSH
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -18,7 +19,12 @@ KEY="${HOME}/.ssh/wayfinder_bridge"
 
 die() { printf '\033[1;31m[connect] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
-[[ $# -ge 1 ]] || die "Usage: connect.sh <droplet-name> [command...]"
+# --dry-run resolves the target and prints the ssh command WITHOUT connecting.
+# Used by the build harness to validate inventory resolution offline.
+DRY_RUN=0
+if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; shift; fi
+
+[[ $# -ge 1 ]] || die "Usage: connect.sh [--dry-run] <droplet-name> [command...]"
 TARGET="$1"; shift || true
 
 [[ -f "${INVENTORY}" ]] || die "No inventory at ${INVENTORY} — run discover.py first."
@@ -45,6 +51,13 @@ PY
 )" || die "$IP"
 
 SSH_OPTS=(-i "${KEY}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+
+if [[ ${DRY_RUN} -eq 1 ]]; then
+    printf '[connect] dry-run: would ssh %s@%s\n' "${SSH_USER}" "${IP}"
+    printf 'ssh %s %s@%s%s\n' "${SSH_OPTS[*]}" "${SSH_USER}" "${IP}" \
+        "${*:+ $*}"
+    exit 0
+fi
 
 if [[ $# -eq 0 ]]; then
     exec ssh "${SSH_OPTS[@]}" "${SSH_USER}@${IP}"

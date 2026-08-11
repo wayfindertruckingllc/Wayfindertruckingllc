@@ -21,7 +21,10 @@ whatever the API reports.
 
 | Path | Purpose |
 |------|---------|
-| `bootstrap.sh` | One-time provisioning per droplet: Python + Node + Claude Code CLI, non-root `wayfinder` user, nginx + firewall, dedicated SSH key, fleet discovery. |
+| `Makefile` | One-command entrypoint. `make build` validates the whole bridge offline; `make bootstrap` provisions a real droplet. Run `make help` for all targets. |
+| `scripts/` | The build harness: `preflight.sh` (tools + `.env`), `lint.sh` (shell/py/json), `render.sh` (nginx config + manifest), `selftest.sh` (offline functional tests). |
+| `tests/` | Offline tests — `test_discover.py` exercises discovery against a mocked DigitalOcean API (pure stdlib). |
+| `bootstrap.sh` | One-time provisioning per droplet: Python + Node + Claude Code CLI, non-root `wayfinder` user, nginx + firewall, dedicated SSH key, fleet discovery. Pass `--check` to validate without root or side effects. |
 | `do/discover.py` | Enumerate droplets via the DO API token → `inventory.json` (classifies public/private, records public+private IPs). Pure stdlib. |
 | `do/connect.sh` | SSH to a droplet by name using the discovered inventory + bridge key. |
 | `agent/run-agent.sh` | Run the agent locally, or `--on <droplet>` to run it on a sibling. Injects fleet awareness into the system prompt. |
@@ -30,6 +33,44 @@ whatever the API reports.
 | `deploy.sh` | Update the live marketing site (`git pull` + nginx reload). |
 | `nginx/wayfinder.conf` | nginx server block for the static site. |
 | `.env.example` | Configuration template — copy to `.env` and fill in. |
+
+---
+
+## Build & validate (no droplet needed)
+
+The bridge has no compile step, so "building" it means proving the whole thing
+is coherent and will work on a real droplet — **without** needing one. One
+command does it, entirely offline (no DO token, no SSH, no root):
+
+```bash
+cd droplet
+make build
+```
+
+`make build` runs four stages and stops on the first failure:
+
+1. **check** — required tools present; `.env` (or `.env.example`) has the keys
+   bootstrap needs.
+2. **lint** — every shell script parses (`shellcheck` when installed, else
+   `bash -n`), the Python byte-compiles, the JSON is valid.
+3. **render** — writes `build/wayfinder.conf` (nginx block with your domain
+   substituted) and `build/manifest.txt` (every file + `sha256`) so you can
+   eyeball exactly what will be installed.
+4. **selftest** — runs `discover.py` against a **mocked** DigitalOcean API,
+   resolves droplet IPs through `connect.sh --dry-run` (including VPC mode), and
+   dry-runs `bootstrap.sh --check`.
+
+A green `make build` means it's safe to fill in a real `.env` and provision:
+
+```bash
+make help          # list every target
+make check-strict  # like check, but require a real filled-in .env
+make bootstrap     # runs check-strict, then `sudo bash bootstrap.sh` (real)
+make clean         # remove build/
+```
+
+Individual pieces are runnable on their own too, e.g. `bash bootstrap.sh
+--check` or `bash do/connect.sh --dry-run <name>`.
 
 ---
 
