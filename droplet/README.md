@@ -1,56 +1,90 @@
 # Droplet Bridge
 
-A **bridge to a DigitalOcean droplet**: tooling that turns a fresh Ubuntu
-droplet into a self-hosted [Claude Code](https://claude.com/claude-code)
-development host that also serves the live Wayfinder Trucking site.
+Tooling that turns DigitalOcean droplets into a **Wayfinder fleet**: each
+droplet serves the marketing site *and* hosts a Claude Code agent that develops
+the Python **insights** project, is aware of its sibling droplets (discovered
+from the DigitalOcean API), and can reach them over SSH.
 
-Once activated, the droplet can:
+The bridge is built for two droplets — a **public** one (internet-facing) and a
+**private** one (data/compute) — but discovery is dynamic, so it works for
+whatever the API reports.
 
-1. **Serve the site** — nginx serves `index.html` straight from the git
-   working tree, so a deploy is a `git pull` + reload.
-2. **Develop itself** — a Claude Code agent runs *on the droplet*, in the
-   project, and can build the next phase of the site and tools, commit to a
-   review branch, and push it back to GitHub.
-
-> **Why it's built here and not "logged into" directly:** this repo is the
-> durable half of the bridge. The session that created it runs in a sandbox
-> with no route to your droplet — no IP, no SSH key. You run the two commands
-> below on the droplet once; after that the droplet is the autonomous host.
+> **What "getting the agent on the droplets" actually means.** The agent isn't
+> a chat session reaching through the wire — it's a Claude Code instance that
+> runs *on each droplet*, launched by `run-agent.sh`, with its own context. The
+> job of this repo is to make that on-droplet agent excellent: right runtime,
+> fleet awareness, cross-droplet reach, pre-approved dev commands, and guardrails.
 
 ---
 
 ## What's in this directory
 
-| File | Purpose |
+| Path | Purpose |
 |------|---------|
-| `bootstrap.sh` | One-time provisioning: installs Node, git, nginx, the Claude Code CLI, creates a non-root `wayfinder` user, clones the repo, wires up nginx + firewall. |
-| `deploy.sh` | Pull the latest deploy branch into the web root and reload nginx. |
-| `agent/run-agent.sh` | Run the autonomous Claude Code agent on the droplet to build features, then commit + push to the agent branch. |
+| `bootstrap.sh` | One-time provisioning per droplet: Python + Node + Claude Code CLI, non-root `wayfinder` user, nginx + firewall, dedicated SSH key, fleet discovery. |
+| `do/discover.py` | Enumerate droplets via the DO API token → `inventory.json` (classifies public/private, records public+private IPs). Pure stdlib. |
+| `do/connect.sh` | SSH to a droplet by name using the discovered inventory + bridge key. |
+| `agent/run-agent.sh` | Run the agent locally, or `--on <droplet>` to run it on a sibling. Injects fleet awareness into the system prompt. |
+| `agent/settings.json` | Claude Code settings: pre-approved safe Python/git commands so the agent runs uninterrupted. |
+| `agent/AGENT_NOTES.md` | Operating brief appended to the agent's system prompt. |
+| `deploy.sh` | Update the live marketing site (`git pull` + nginx reload). |
 | `nginx/wayfinder.conf` | nginx server block for the static site. |
 | `.env.example` | Configuration template — copy to `.env` and fill in. |
 
 ---
 
-## Activate the bridge (once, on the droplet)
+## Activate the bridge (once per droplet)
 
-Create an Ubuntu 22.04/24.04 droplet, SSH in as root, then:
+On **each** droplet (public first, then private), SSH in as root:
 
 ```bash
-# 1. Get the bridge onto the droplet
 git clone https://github.com/wayfindertruckingllc/wayfindertruckingllc.git /tmp/wf
 cd /tmp/wf/droplet
-
-# 2. Configure it (fill in domain + your Anthropic API key)
-cp .env.example .env
-nano .env
-
-# 3. Provision everything
+cp .env.example .env && nano .env      # fill in tokens, key, domain
 sudo bash bootstrap.sh
 ```
 
-When it finishes, the site is live on `http://<your-domain-or-ip>`.
+Fill in `.env` with:
 
-For HTTPS:
+- `DIGITALOCEAN_TOKEN` — so the bridge can discover the fleet.
+- `ANTHROPIC_API_KEY` — a dedicated, revocable key for the on-droplet agent.
+- `INSIGHTS_REPO_URL` — the Python insights project's git remote (optional; if
+  set, it's cloned to `PROJECT_DIR`).
+- `DOMAIN` — or the droplet IP if you have no domain yet.
+
+### Wiring the two droplets together
+
+`bootstrap.sh` prints the droplet's **bridge public key** when it finishes.
+Run it on the **public** droplet first, copy the printed key, and paste it into
+the **private** droplet's `.env` as `PEER_AGENT_PUBKEY` before bootstrapping the
+private one. That authorizes the public droplet's agent to reach the private
+droplet. If the droplets share a VPC, set `PREFER_PRIVATE=1` so connections use
+private IPs.
+
+---
+
+## Day-to-day (as the `wayfinder` user)
+
+```bash
+sudo -iu wayfinder
+
+~/bridge/discover.py                       # refresh the fleet inventory
+~/bridge/connect.sh insights-private       # SSH to a sibling by name
+~/bridge/connect.sh insights-private "df -h"
+
+# Let the agent build on THIS droplet
+~/bridge/run-agent.sh "Add a churn-rate panel to the insights dashboard"
+
+# ...or dispatch it to run on the sibling droplet
+~/bridge/run-agent.sh --on insights-private "Backfill the metrics table"
+
+~/bridge/deploy.sh                         # update the live marketing site
+```
+
+The agent works on `AGENT_BRANCH`, commits, and pushes — nothing goes live
+until you review and merge.
+
+For HTTPS on the public droplet:
 
 ```bash
 apt-get install -y certbot python3-certbot-nginx
@@ -59,66 +93,29 @@ certbot --nginx -d your-domain.com -d www.your-domain.com
 
 ---
 
-## Day-to-day use (as the `wayfinder` user)
-
-```bash
-sudo -iu wayfinder
-
-# Update the live site to the latest committed code
-~/bridge/deploy.sh
-
-# Let the agent build something, then push it for review
-~/bridge/run-agent.sh "Add a 'Request a Quote' form with the brand gold styling"
-
-# Or open an interactive agent session
-~/bridge/run-agent.sh
-```
-
-The agent always works on `AGENT_BRANCH` (default
-`claude/droplet-bridge-xp27k1`), never directly on the branch that's live. To
-promote reviewed work:
-
-```bash
-cd /var/www/wayfinder
-git checkout main
-git merge claude/droplet-bridge-xp27k1
-git push origin main
-~/bridge/deploy.sh
-```
-
----
-
 ## Security notes — read before granting autonomy
 
-Giving an agent the ability to write code on a server is real power. This
-bridge is built to keep that power scoped and reversible:
+This bridge hands an agent real reach over real infrastructure. It is built to
+keep that scoped and reversible:
 
-- **Non-root by default.** The site and the agent run as the unprivileged
-  `wayfinder` user, not root.
-- **Secrets stay off the web.** Your API key lives in
-  `/home/wayfinder/.config/wayfinder/.env` at mode `0600`, outside the web
-  root, and `.env` is git-ignored so it can't be committed.
-- **Dedicated, revocable key.** Use an Anthropic API key created just for this
-  droplet. If anything looks wrong, revoke it at console.anthropic.com and the
-  agent is instantly grounded.
-- **Review before live.** The agent pushes to a branch; nothing it writes goes
-  live until you merge and run `deploy.sh`.
-- **Start cautious.** Set `AGENT_PERMISSION_MODE=plan` in `.env` for the first
-  run to watch what the agent proposes before letting it edit
-  (`acceptEdits`) or run tools freely (`dontAsk`).
-- **Firewall on.** `bootstrap.sh` enables `ufw` allowing only SSH and
-  HTTP/HTTPS.
+- **Non-root.** The site and agent run as the unprivileged `wayfinder` user.
+- **Secrets off the web, off git.** Tokens and keys live in
+  `/home/wayfinder/.config/wayfinder/.env` (`0600`), outside the web root;
+  `.env` is git-ignored.
+- **Scoped, revocable credentials.** Use a DO API token and an Anthropic key
+  created just for this fleet. Revoke either instantly if something looks off —
+  the DO token only powers *discovery*, and revoking the Anthropic key grounds
+  the agent.
+- **Least-privilege SSH.** Cross-droplet access uses a dedicated ed25519 key
+  authorized only where you paste it — not your personal key.
+- **Review before live.** The agent pushes to a branch; you merge + `deploy.sh`.
+- **Guardrails.** `settings.json` denies force-pushes and `rm -rf /`;
+  `AGENT_NOTES.md` tells the agent to stop and surface destructive actions
+  (dropping data, deleting droplets/volumes, DNS/firewall changes) rather than
+  do them. Start with `AGENT_PERMISSION_MODE=plan` and broaden once trusted.
 
 ### Push access for the agent
 
-For the agent to push its work, the droplet's git remote needs write access.
-Either:
-
-- **Deploy key (recommended):** generate a key on the droplet as the
-  `wayfinder` user (`ssh-keygen -t ed25519`), add the public key as a
-  repo **deploy key with write access** on GitHub, and set `REPO_URL` to the
-  SSH form (`git@github.com:owner/repo.git`); or
-- **Fine-grained PAT:** create a token limited to this repo with Contents:
-  write, and use an HTTPS `REPO_URL` that includes it.
-
-Prefer the deploy key — it's scoped to this one repository and easy to revoke.
+For the agent to push its work, the droplet's git remote needs write access:
+add a **deploy key with write access** (scoped to the one repo, recommended) or
+a fine-grained PAT in the HTTPS `REPO_URL`/`INSIGHTS_REPO_URL`.

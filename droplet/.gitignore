@@ -2,3 +2,7 @@
 .env
 *.env
 !.env.example
+
+# Python bytecode from local runs
+__pycache__/
+*.pyc
