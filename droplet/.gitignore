@@ -6,3 +6,6 @@
 # Python bytecode from local runs
 __pycache__/
 *.pyc
+
+# Build harness output (rendered config + manifest)
+build/

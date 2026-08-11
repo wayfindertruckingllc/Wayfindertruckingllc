@@ -13,6 +13,10 @@
 #     cp .env.example .env && nano .env      # fill in real values
 #     sudo bash bootstrap.sh
 #
+# Validate first, without root or side effects:
+#
+#     bash bootstrap.sh --check
+#
 # Idempotent — safe to re-run to pick up changes.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -28,16 +32,68 @@ log() { printf '\033[1;33m[bridge]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[bridge] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 asuser() { sudo -u "${APP_USER}" -H "$@"; }
 
-[[ $EUID -eq 0 ]] || die "Run as root (use sudo)."
-[[ -f "${BRIDGE_DIR}/.env" ]] || die "Copy .env.example to .env and fill it in first."
+# --check / --dry-run: validate prerequisites + config and exit, changing
+# nothing. Runs without root; used by the build harness (`make selftest`).
+CHECK=0
+[[ "${1:-}" == "--check" || "${1:-}" == "--dry-run" ]] && CHECK=1
 
-# shellcheck disable=SC1091
-set -a; source "${BRIDGE_DIR}/.env"; set +a
+[[ ${CHECK} -eq 1 || $EUID -eq 0 ]] || die "Run as root (use sudo), or pass --check to validate."
+
+# Config source: .env for real runs; --check falls back to .env.example so a
+# fresh clone validates without secrets.
+ENV_FILE="${BRIDGE_DIR}/.env"
+if [[ ! -f "${ENV_FILE}" ]]; then
+    if [[ ${CHECK} -eq 1 && -f "${BRIDGE_DIR}/.env.example" ]]; then
+        log "--check: no .env — validating against .env.example."
+        ENV_FILE="${BRIDGE_DIR}/.env.example"
+    else
+        die "Copy .env.example to .env and fill it in first."
+    fi
+fi
+
+# shellcheck disable=SC1090,SC1091
+set -a; source "${ENV_FILE}"; set +a
 : "${REPO_URL:?REPO_URL missing in .env}"
 : "${DOMAIN:?DOMAIN missing in .env}"
 DEPLOY_BRANCH="${DEPLOY_BRANCH:-main}"
 STACK="${STACK:-python}"
 PROJECT_DIR="${PROJECT_DIR:-${HOME_DIR}/insights}"
+
+# ── Dry-run validation: prove the bootstrap is coherent, then exit ────────────
+if [[ ${CHECK} -eq 1 ]]; then
+    fail=0
+    ck()  { printf '  \033[0;32m✓\033[0m %s\n' "$*"; }
+    ckx() { printf '  \033[0;31m✗\033[0m %s\n' "$*"; fail=1; }
+    log "Dry-run validation (no changes will be made)…"
+
+    for f in deploy.sh do/discover.py do/connect.sh agent/run-agent.sh \
+             agent/settings.json agent/AGENT_NOTES.md nginx/wayfinder.conf; do
+        [[ -f "${BRIDGE_DIR}/${f}" ]] && ck "found ${f}" || ckx "missing ${f}"
+    done
+
+    for key in REPO_URL DEPLOY_BRANCH DOMAIN; do
+        [[ -n "${!key:-}" ]] && ck "${key}=${!key}" || ckx "${key} is empty"
+    done
+
+    case " python node docker " in
+        *" ${STACK%% *} "*) ck "STACK='${STACK}' recognized" ;;
+        *) ckx "STACK='${STACK}' has no known runtime (expected python/node/docker)" ;;
+    esac
+
+    tmp="$(mktemp)"
+    sed "s/__DOMAIN__/${DOMAIN}/g" "${BRIDGE_DIR}/nginx/wayfinder.conf" > "${tmp}"
+    if grep -q '__DOMAIN__' "${tmp}"; then ckx "nginx template did not fully render"; else ck "nginx template renders for ${DOMAIN}"; fi
+    rm -f "${tmp}"
+
+    [[ -n "${DIGITALOCEAN_TOKEN:-}" ]] && ck "DIGITALOCEAN_TOKEN set (fleet discovery on)" \
+        || printf '  \033[0;33m!\033[0m DIGITALOCEAN_TOKEN empty — discovery will be skipped\n'
+    [[ -n "${ANTHROPIC_API_KEY:-}" ]] && ck "ANTHROPIC_API_KEY set (agent can run)" \
+        || printf '  \033[0;33m!\033[0m ANTHROPIC_API_KEY empty — run-agent.sh will refuse until set\n'
+
+    [[ ${fail} -eq 0 ]] || die "Dry-run validation FAILED."
+    log "Dry-run OK — would provision user '${APP_USER}', nginx for '${DOMAIN}', site → ${APP_DIR}."
+    exit 0
+fi
 
 # ── 1. System packages ───────────────────────────────────────────────────────
 log "Installing base packages…"
